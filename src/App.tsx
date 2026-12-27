@@ -12,7 +12,7 @@ import {
 import "./App.css";
 import {
   errorMessage,
-  fetchDeviceInfo,
+  fetchDeviceStatus,
   getConfig,
   purgeDeviceData,
   saveConfig,
@@ -165,10 +165,11 @@ function Shell() {
     let alive = true;
     setActiveDeviceName(null);
     if (!activeId) return;
-    fetchDeviceInfo()
-      .then((info) => {
+    // Passive lookup: answered from the cached snapshot, no HTTP to the device.
+    fetchDeviceStatus()
+      .then(({ info }) => {
         if (!alive) return;
-        const name = typeof info.name === "string" ? info.name : null;
+        const name = typeof info?.name === "string" ? info.name : null;
         setActiveDeviceName(name);
         if (name) persistDeviceName(activeId, name);
       })

@@ -25,6 +25,8 @@ use crate::widgets::{countdown, crypto, weather};
 pub struct PushOutcome {
     pub filename: String,
     pub gallery: String,
+    /// The `/deviceInfo` that verified the push — a free status snapshot.
+    pub info: crate::device::DeviceInfo,
 }
 
 fn to_capture_orientation(orientation: PanelOrientation, rotate: RotateDirection) -> Orientation {
@@ -136,8 +138,8 @@ pub async fn render_widget_config(
     capture::render_widget(app, html, orientation, panel_width, panel_height, rotate_to_panel).await
 }
 
-/// Renders `req` and pushes it to the device: wake-if-needed
-/// -> render -> `upload_and_show` under a fresh `<upload_prefix>_<timestamp>`
+/// Renders `req` and pushes it to the device: render -> wake-if-needed
+/// -> `upload_and_show` under a fresh `<upload_prefix>_<timestamp>`
 /// filename, verified as actually displayed. This is the
 /// entry point the scheduler calls directly — it supplies its own
 /// `DeviceClient`, cache dir and clock, with no dependency on the Widgets
@@ -146,24 +148,28 @@ pub async fn push_widget_config(
     app: &AppHandle,
     client: &DeviceClient,
     req: &WidgetRenderConfig,
-    panel_width: u32,
-    panel_height: u32,
+    cached_panel_size: Option<(u32, u32)>,
     cache_dir: &Path,
     gallery: &str,
     now: NaiveDateTime,
 ) -> Result<PushOutcome, String> {
-    client.wake_if_needed().await.map_err(|e| e.to_string())?;
-    // Push always uploads the panel-native (rotated) bitmap.
-    let jpeg =
-        render_widget_config(app, req, panel_width, panel_height, cache_dir, now, true).await?;
     let timestamp = now.format("%Y%m%d_%H%M%S").to_string();
-    let result = client
-        .upload_and_show(jpeg, req.widget.upload_prefix(), gallery, &timestamp)
-        .await
-        .map_err(|e| e.to_string())?;
+    // Render before waking whenever the panel size is already known, so the
+    // device is only awake for the upload itself (see `device::link`). Push
+    // always uploads the panel-native (rotated) bitmap.
+    let result = crate::device::link::push_rendered(
+        client,
+        cached_panel_size,
+        |w, h| render_widget_config(app, req, w, h, cache_dir, now, true),
+        req.widget.upload_prefix(),
+        gallery,
+        &timestamp,
+    )
+    .await?;
     Ok(PushOutcome {
         filename: result.filename,
         gallery: result.gallery,
+        info: result.info,
     })
 }
 
@@ -225,8 +231,7 @@ pub async fn run_widgets_e2e_check(app: &AppHandle, mock_base_url: &str) -> Resu
         app,
         &client,
         &weather_req,
-        1200,
-        1600,
+        Some((1200, 1600)),
         &cache_dir,
         "default",
         now,

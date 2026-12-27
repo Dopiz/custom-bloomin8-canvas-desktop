@@ -18,7 +18,10 @@ refreshes. Scheduling is done entirely by this app's Rust side
   - `device/` — `DeviceClient` (thin async HTTP client for the Canvas LAN
     protocol, ported from `~/.claude/skills/bloomin8-canvas/scripts/client.py`)
     plus `MockDevice` (`device/mock.rs`) for tests/dev. `wake.rs` handles the
-    BLE wake pulse.
+    BLE wake pulse. `link.rs` is the battery-first connection policy every
+    caller goes through: persisted last-known `/deviceInfo` snapshots
+    (`device_state.json`), a TCP-only liveness probe, a per-device push lock,
+    and `push_rendered` (render first, then wake -> upload -> verify).
   - `widgets/` — one data fetcher per widget (`crypto.rs`, `weather.rs`,
     `countdown.rs`) plus `template.rs` for HTML template rendering.
   - `capture.rs` — renders a widget's HTML in a hidden `WebviewWindow` and
@@ -52,6 +55,15 @@ refreshes. Scheduling is done entirely by this app's Rust side
 - The device sleeps aggressively; a sleeping/unreachable device needs a BLE
   wake pulse (`device/wake.rs`) before HTTP calls will succeed again — poll
   `GET /deviceInfo` for up to ~45s after waking.
+- **Any HTTP request resets the device's `max_idle` timer and keeps it
+  awake** — never poll, and never send a request just to draw UI. Passive
+  paths (app launch, page navigation, previews, tray) read the cached
+  snapshot via `device::link`; "is it awake?" is a bare TCP connect
+  (`DeviceClient::is_reachable`). Live `/deviceInfo` happens only on an
+  explicit Refresh (and only if already awake), a Wake, or as part of a push.
+  Only pushes and the Wake button may BLE-wake the device.
+- Do slow work (data fetch, render, capture) *before* waking the device, using
+  the cached panel size, so it is awake only for the upload itself.
 - Captured JPEGs must be exactly `panel_width x panel_height` pixels (native
   portrait panel size); landscape widgets get rotated back to that size.
 - `GET /gallerys/list` and `GET /playlists/list`-style endpoints return a

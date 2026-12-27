@@ -40,6 +40,17 @@ export interface DeviceInfo {
   [key: string]: unknown;
 }
 
+/** A device's status as the backend resolved it without waking the device
+ * (mirrors Rust `device::link::LinkStatus`): the newest info known (live or
+ * the cached last-known snapshot), when it was received, and whether the
+ * device is awake right now. */
+export interface LinkStatus {
+  info: DeviceInfo | null;
+  /** Unix seconds `info` was received; null if the device never answered. */
+  seen_at: number | null;
+  reachable: boolean;
+}
+
 export interface DeviceSettingsUpdate {
   name?: string;
   sleep_duration?: number;

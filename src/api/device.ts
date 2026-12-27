@@ -2,7 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import type {
   AppConfig,
   BleMatch,
-  DeviceInfo,
+  LinkStatus,
   DeviceSettingsUpdate,
   GalleryImage,
   GallerySummary,
@@ -22,11 +22,18 @@ export function saveConfig(config: AppConfig): Promise<void> {
   return invoke("save_config", { config });
 }
 
-export function fetchDeviceInfo(): Promise<DeviceInfo> {
-  return invoke("device_info");
+/** The active device's status, resolved battery-first: it never wakes the
+ * device, and by default sends it no HTTP at all (any request resets the
+ * device's idle timer and keeps it awake) — the answer is the cached
+ * last-known snapshot plus a TCP liveness probe. Pass `refresh = true` only
+ * for an explicit user action; that fetches live info if the device is
+ * already awake. */
+export function fetchDeviceStatus(refresh = false): Promise<LinkStatus> {
+  return invoke("device_status", { refresh });
 }
 
-export function deviceWake(): Promise<void> {
+/** Wake the device over BLE if needed; resolves with its fresh status. */
+export function deviceWake(): Promise<LinkStatus> {
   return invoke("device_wake");
 }
 

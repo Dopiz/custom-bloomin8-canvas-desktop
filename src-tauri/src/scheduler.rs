@@ -55,7 +55,7 @@ pub struct Schedule {
     /// [`crate::config::DeviceEntry::id`]. `#[serde(default)]` (empty string)
     /// lets a legacy `schedules.json` written before per-device scheduling
     /// deserialize; an empty value is resolved to the active device at run
-    /// time (see [`crate::commands::client_for_device`]).
+    /// time (see [`crate::commands::schedule_target`]).
     #[serde(default)]
     pub device_id: String,
     pub widget: WidgetRenderConfig,
@@ -281,13 +281,16 @@ where
 /// UI currently has selected.
 async fn push_for_schedule(
     app: &AppHandle,
+    device_id: &str,
     client: &DeviceClient,
     widget: &WidgetRenderConfig,
 ) -> Result<String, String> {
-    let (panel_width, panel_height) = match client.info().await {
-        Ok(info) => (info.width, info.height),
-        Err(_) => (commands::DEFAULT_PANEL_WIDTH, commands::DEFAULT_PANEL_HEIGHT),
-    };
+    // Serialize with any other push to the same device, and take the panel
+    // size from the cached snapshot so everything slow happens before the
+    // device is woken (see `device::link`).
+    let _guard = crate::device::link::lock_device(device_id).await;
+    let cached_size = commands::cached_panel_size(app, device_id);
+    let now = chrono::Local::now().naive_local();
 
     // Image schedules bypass the widget render/capture pipeline: read the
     // library original, size it to the panel with the manual push dialog's
@@ -302,38 +305,43 @@ async fn push_for_schedule(
         // `execute_run` records as a failed run (no panic, no retry loop bug).
         let bytes = crate::library::read_image_bytes(app, library_id)?;
         let landscape = matches!(widget.orientation, PanelOrientation::Landscape);
-        let jpeg = commands::process_push_image(
-            &bytes,
-            panel_width,
-            panel_height,
-            landscape,
-            true, // rotate clockwise (image schedules don't expose direction)
-            mode,
-            border == "white",
-        )?;
-        client.wake_if_needed().await.map_err(|e| e.to_string())?;
-        let now = chrono::Local::now().naive_local();
         let timestamp = now.format("%Y%m%d_%H%M%S").to_string();
-        let outcome = client
-            .upload_and_show(jpeg, widget.widget.upload_prefix(), commands::WIDGET_GALLERY, &timestamp)
-            .await
-            .map_err(|e| e.to_string())?;
+        let outcome = crate::device::link::push_rendered(
+            client,
+            cached_size,
+            |w, h| {
+                let jpeg = commands::process_push_image(
+                    &bytes,
+                    w,
+                    h,
+                    landscape,
+                    true, // rotate clockwise (image schedules don't expose direction)
+                    mode,
+                    border == "white",
+                );
+                async move { jpeg }
+            },
+            widget.widget.upload_prefix(),
+            commands::WIDGET_GALLERY,
+            &timestamp,
+        )
+        .await?;
+        commands::remember_info(app, device_id, &outcome.info);
         return Ok(outcome.filename);
     }
 
     let cache_dir = commands::widget_cache_dir(app)?;
-    let now = chrono::Local::now().naive_local();
     let outcome = render_service::push_widget_config(
         app,
         client,
         widget,
-        panel_width,
-        panel_height,
+        cached_size,
         &cache_dir,
         commands::WIDGET_GALLERY,
         now,
     )
     .await?;
+    commands::remember_info(app, device_id, &outcome.info);
     Ok(outcome.filename)
 }
 
@@ -353,8 +361,8 @@ async fn run_scheduled(
     history_path: &Path,
     retry_delay: Duration,
 ) -> std::io::Result<HistoryEntry> {
-    let client = match commands::client_for_device(app, device_id) {
-        Ok(client) => client,
+    let (resolved_id, client) = match commands::schedule_target(app, device_id) {
+        Ok(target) => target,
         Err(err) => {
             let now = chrono::Local::now().naive_local();
             let entry = HistoryEntry {
@@ -380,7 +388,8 @@ async fn run_scheduled(
             let app = app.clone();
             let client = client.clone();
             let widget = widget.clone();
-            async move { push_for_schedule(&app, &client, &widget).await }
+            let resolved_id = resolved_id.clone();
+            async move { push_for_schedule(&app, &resolved_id, &client, &widget).await }
         },
     )
     .await?;
@@ -629,8 +638,7 @@ pub async fn run_scheduler_e2e_check(app: &AppHandle, mock_base_url: &str) -> Re
                         &app,
                         &client,
                         &req,
-                        1200,
-                        1600,
+                        Some((1200, 1600)),
                         &cache_dir,
                         "default",
                         chrono::Local::now().naive_local(),
@@ -698,8 +706,7 @@ pub async fn run_scheduler_e2e_check(app: &AppHandle, mock_base_url: &str) -> Re
                         &app,
                         &client,
                         &req,
-                        1200,
-                        1600,
+                        Some((1200, 1600)),
                         &cache_dir,
                         "default",
                         chrono::Local::now().naive_local(),
@@ -739,8 +746,7 @@ pub async fn run_scheduler_e2e_check(app: &AppHandle, mock_base_url: &str) -> Re
                         &app,
                         &client,
                         &req,
-                        1200,
-                        1600,
+                        Some((1200, 1600)),
                         &cache_dir,
                         "default",
                         chrono::Local::now().naive_local(),

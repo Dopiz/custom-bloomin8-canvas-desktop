@@ -97,6 +97,27 @@ impl DeviceClient {
         format!("{}{}", self.base_url, path)
     }
 
+    /// Side-effect-free liveness check: a bare TCP connect to the device's
+    /// HTTP port, with no request sent.
+    ///
+    /// Any HTTP request resets the firmware's `max_idle` timer and so keeps a
+    /// battery-powered Canvas awake; a TCP handshake does not. Passive status
+    /// checks (app launch, page navigation) therefore use this instead of
+    /// `GET /deviceInfo`. A sleeping device is off Wi-Fi, so the connect fails
+    /// or times out and this returns `false`.
+    pub async fn is_reachable(&self, timeout: Duration) -> bool {
+        let Ok(url) = reqwest::Url::parse(&self.base_url) else {
+            return false;
+        };
+        let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default()) else {
+            return false;
+        };
+        matches!(
+            tokio::time::timeout(timeout, tokio::net::TcpStream::connect((host, port))).await,
+            Ok(Ok(_))
+        )
+    }
+
     /// `GET /deviceInfo` — width, height, battery, current image, gallery,
     /// `max_idle`, etc.
     pub async fn info(&self) -> Result<DeviceInfo, DeviceError> {
@@ -280,13 +301,14 @@ impl DeviceClient {
         if !shown.ends_with(&filename) {
             return Err(DeviceError::DisplayVerificationFailed {
                 expected: filename,
-                actual: info.image,
+                actual: info.image.clone(),
             });
         }
 
         Ok(UploadAndShowResult {
             filename,
             gallery: gallery.to_string(),
+            info,
         })
     }
 
@@ -383,7 +405,10 @@ impl DeviceClient {
     /// Tries `info()` first (using this client's usual
     /// `info_timeout`); if that fails, triggers the real BLE wake pulse and
     /// polls `info()` for up to 45s.
-    pub async fn wake_if_needed(&self) -> Result<(), DeviceError> {
+    ///
+    /// Returns the `/deviceInfo` that proved the device awake, so callers get
+    /// the panel size and a fresh status snapshot without a second request.
+    pub async fn wake_if_needed(&self) -> Result<DeviceInfo, DeviceError> {
         let hint = self
             .ble_hint
             .clone()
@@ -418,21 +443,21 @@ impl DeviceClient {
         ble_name: String,
         poll_interval: Duration,
         wake_budget: Duration,
-    ) -> Result<(), DeviceError>
+    ) -> Result<DeviceInfo, DeviceError>
     where
         F: FnOnce(String) -> Fut,
         Fut: Future<Output = ()>,
     {
-        if self.info().await.is_ok() {
-            return Ok(());
+        if let Ok(info) = self.info().await {
+            return Ok(info);
         }
 
         waker(ble_name).await;
 
         let deadline = tokio::time::Instant::now() + wake_budget;
         loop {
-            if self.info().await.is_ok() {
-                return Ok(());
+            if let Ok(info) = self.info().await {
+                return Ok(info);
             }
             if tokio::time::Instant::now() >= deadline {
                 return Err(DeviceError::WakeTimeout(wake_budget));
