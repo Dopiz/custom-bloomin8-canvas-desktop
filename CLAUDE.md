@@ -25,7 +25,8 @@ refreshes. Scheduling is done entirely by this app's Rust side
   - `widgets/` — one data fetcher per widget (`crypto.rs`, `weather.rs`,
     `countdown.rs`) plus `template.rs` for HTML template rendering.
   - `capture.rs` — renders a widget's HTML in a hidden `WebviewWindow` and
-    uses WKWebView's native `takeSnapshot` to screenshot it to JPEG. Honors a
+    screenshots it natively to JPEG: WKWebView's `takeSnapshot` on macOS,
+    WebView2's DevTools `Page.captureScreenshot` on Windows. Honors a
     `rotate_to_panel` flag (landscape widgets are captured at swapped
     dimensions, then rotated back to the panel's native portrait pixels).
   - `render_service.rs` — orchestrates one widget render/push end-to-end
@@ -90,7 +91,9 @@ refreshes. Scheduling is done entirely by this app's Rust side
 
 - Rust unit tests target `MockDevice`, not the real Canvas.
 - Screenshot/GUI-dependent tests (`capture.rs`, `--capture-spike`) need a real
-  WindowServer session (macOS) — they won't work headless.
+  desktop session (macOS WindowServer, or Windows) — they won't work headless.
+- CI (`.github/workflows/build.yml`) builds + unit-tests macOS and Windows on
+  every PR and uploads the installers as artifacts.
 
 ## Conventions
 

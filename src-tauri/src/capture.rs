@@ -4,10 +4,13 @@
 //! WebviewWindow at the exact logical size -> the window loads `capture.html`
 //! (app URL, so Tauri IPC works), pulls the HTML via `get_capture_payload`,
 //! document.write()s it, waits for fonts/layout and signals readiness via
-//! `notify_capture_ready` -> Rust captures the WKWebView with the native
-//! `takeSnapshot` API (PNG bytes), asserts exact dimensions, optionally
-//! rotates a landscape capture back to portrait-native, and re-encodes as
-//! JPEG quality 92.
+//! `notify_capture_ready` -> Rust captures the webview natively (PNG bytes),
+//! asserts exact dimensions, optionally rotates a landscape capture back to
+//! portrait-native, and re-encodes as JPEG quality 92.
+//!
+//! The native capture is per-platform (`take_native_snapshot`): WKWebView's
+//! `takeSnapshot` on macOS, and WebView2's DevTools-protocol
+//! `Page.captureScreenshot` on Windows.
 //!
 //! Why native snapshot instead of the preferred html-to-image: WebKit taints
 //! any canvas that has drawn an SVG containing
@@ -182,17 +185,13 @@ async fn capture_html(
     })?;
 
     // Wait for the page to signal "template loaded, fonts ready", then take a
-    // native WKWebView snapshot. Tear down the window no matter what happened.
+    // native webview snapshot. Tear down the window no matter what happened.
     let result = async {
         let ready = tokio::time::timeout(CAPTURE_TIMEOUT, rx)
             .await
             .map_err(|_| format!("capture timed out after {CAPTURE_TIMEOUT:?}"))?
             .map_err(|_| "capture channel dropped".to_string())??;
-        // WKSnapshotConfiguration.snapshotWidth is in POINTS and the output
-        // bitmap is points * backingScaleFactor, so divide by the window's
-        // scale factor to land on exactly `width` pixels.
-        let scale = window.scale_factor().map_err(|e| e.to_string())?;
-        let png = take_native_snapshot(&window, width as f64 / scale).await?;
+        let png = take_native_snapshot(&window, width, height).await?;
         decode_exact(png, ready, width, height)
     }
     .await;
@@ -207,15 +206,21 @@ async fn capture_html(
     result
 }
 
-/// Captures the webview content as PNG bytes using WKWebView's takeSnapshot.
-/// `snapshot_width_points` sets the output width in points; the resulting
-/// bitmap is points * backingScaleFactor pixels (aspect ratio preserved).
+/// Captures the webview content as PNG bytes, `width` x `height` pixels,
+/// using WKWebView's takeSnapshot.
 #[cfg(target_os = "macos")]
 async fn take_native_snapshot(
     window: &WebviewWindow,
-    snapshot_width_points: f64,
+    width: u32,
+    _height: u32,
 ) -> Result<Vec<u8>, String> {
     use std::sync::Mutex as StdMutex;
+
+    // WKSnapshotConfiguration.snapshotWidth is in POINTS and the output
+    // bitmap is points * backingScaleFactor (aspect ratio preserved), so
+    // divide by the window's scale factor to land on exactly `width` pixels.
+    let scale = window.scale_factor().map_err(|e| e.to_string())?;
+    let snapshot_width_points = width as f64 / scale;
 
     let (tx, rx) = oneshot::channel::<Result<Vec<u8>, String>>();
     let tx = std::sync::Arc::new(StdMutex::new(Some(tx)));
@@ -281,12 +286,126 @@ async fn take_native_snapshot(
         .map_err(|_| "native snapshot channel dropped".to_string())?
 }
 
-#[cfg(not(target_os = "macos"))]
+/// Captures the webview content as PNG bytes, `width` x `height` pixels,
+/// through WebView2's DevTools protocol.
+///
+/// `Emulation.setDeviceMetricsOverride` pins the viewport to exactly
+/// `width` x `height` CSS pixels at a device scale factor of 1 before the
+/// screenshot. That makes the output size independent of the two things that
+/// would otherwise distort it on Windows: the display's DPI scaling (150%
+/// would yield a 1.5x bitmap) and the OS clamping a hidden 1200x1600 window to
+/// a smaller screen.
+#[cfg(windows)]
+async fn take_native_snapshot(
+    window: &WebviewWindow,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, String> {
+    use base64::Engine as _;
+
+    devtools_call(
+        window,
+        "Emulation.setDeviceMetricsOverride",
+        serde_json::json!({
+            "width": width,
+            "height": height,
+            "deviceScaleFactor": 1,
+            "mobile": false,
+        }),
+    )
+    .await?;
+    // Let the page re-layout and repaint at the pinned viewport.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let reply = devtools_call(
+        window,
+        "Page.captureScreenshot",
+        serde_json::json!({
+            "format": "png",
+            "captureBeyondViewport": true,
+            "clip": { "x": 0, "y": 0, "width": width, "height": height, "scale": 1 },
+        }),
+    )
+    .await?;
+    let reply: serde_json::Value = serde_json::from_str(&reply)
+        .map_err(|e| format!("captureScreenshot returned invalid JSON: {e}"))?;
+    let data = reply
+        .get("data")
+        .and_then(|d| d.as_str())
+        .ok_or("captureScreenshot returned no image data")?;
+    base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .map_err(|e| format!("captureScreenshot returned invalid base64: {e}"))
+}
+
+/// Runs one DevTools-protocol method on the window's WebView2 and returns its
+/// JSON result.
+#[cfg(windows)]
+async fn devtools_call(
+    window: &WebviewWindow,
+    method: &'static str,
+    params: serde_json::Value,
+) -> Result<String, String> {
+    use webview2_com::CallDevToolsProtocolMethodCompletedHandler;
+    use windows_core::HSTRING;
+
+    let (tx, rx) = oneshot::channel::<Result<String, String>>();
+    let tx = std::sync::Arc::new(Mutex::new(Some(tx)));
+    let params = params.to_string();
+
+    let tx_call = tx.clone();
+    window
+        .with_webview(move |webview| {
+            let tx_done = tx_call.clone();
+            let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
+                move |status, json| {
+                    if let Some(tx) = tx_done.lock().unwrap().take() {
+                        let _ = tx.send(
+                            status
+                                .map(|()| json)
+                                .map_err(|e| format!("{method} failed: {e}")),
+                        );
+                    }
+                    Ok(())
+                },
+            ));
+            // Runs on the main (UI) thread, as WebView2 requires.
+            let started = unsafe {
+                let controller = webview.controller();
+                // The capture window is never shown; tell WebView2 to render
+                // anyway (it stops producing frames when marked not visible).
+                controller
+                    .SetIsVisible(true)
+                    .and_then(|()| controller.CoreWebView2())
+                    .and_then(|core| {
+                        core.CallDevToolsProtocolMethod(
+                            &HSTRING::from(method),
+                            &HSTRING::from(params),
+                            &handler,
+                        )
+                    })
+            };
+            if let Err(e) = started {
+                if let Some(tx) = tx_call.lock().unwrap().take() {
+                    let _ = tx.send(Err(format!("{method} could not start: {e}")));
+                }
+            }
+        })
+        .map_err(|e| format!("with_webview failed: {e}"))?;
+
+    tokio::time::timeout(CAPTURE_TIMEOUT, rx)
+        .await
+        .map_err(|_| format!("{method} timed out after {CAPTURE_TIMEOUT:?}"))?
+        .map_err(|_| format!("{method} channel dropped"))?
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 async fn take_native_snapshot(
     _window: &WebviewWindow,
-    _snapshot_width_points: f64,
+    _width: u32,
+    _height: u32,
 ) -> Result<Vec<u8>, String> {
-    Err("native snapshot only implemented for macOS".into())
+    Err("native snapshot is only implemented for macOS and Windows".into())
 }
 
 fn build_capture_window(
