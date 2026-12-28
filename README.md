@@ -104,9 +104,8 @@ app.
 
 "Bloomin8", "BLOOMIN8" and any related names, logos, or trademarks belong to
 their respective owners and are used here **only to identify the device this
-tool is compatible with**. The app icon is this project's own artwork, not an
-official mark. Please don't contact BLOOMIN8 support about this app — they
-don't make it and can't help with it.
+tool is compatible with**. Please don't contact BLOOMIN8 support about this app
+— they don't make it and can't help with it.
 
 It is shared for personal, educational, non-commercial use. The software is
 provided **"AS IS", without warranty of any kind**, express or implied. **Use
