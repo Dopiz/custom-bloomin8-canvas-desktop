@@ -101,6 +101,22 @@ pub fn note_device_info(app: &AppHandle, info: &DeviceInfo) {
     refresh_tooltip(app);
 }
 
+/// Passive counterpart of [`note_device_info`] for a status lookup that may
+/// have found the device asleep: shows the last-known battery with an
+/// "Asleep" label instead of leaving a stale "Online" in the tooltip.
+pub fn note_link_status(app: &AppHandle, status: &crate::device::link::LinkStatus) {
+    let battery = status.info.as_ref().and_then(|i| i.battery);
+    let label = if status.reachable { "Online" } else { "Asleep" };
+    let text = match battery {
+        Some(b) => format!("{label} \u{b7} {b}%"),
+        None => label.to_string(),
+    };
+    if let Some(state) = app.try_state::<DeviceStatus>() {
+        state.set(text);
+    }
+    refresh_tooltip(app);
+}
+
 /// Builds the tray menu from whatever is on disk right now: one "Refresh
 /// <name> now" entry per enabled schedule, then "Open app" and "Quit".
 fn build_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {

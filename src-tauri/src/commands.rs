@@ -10,6 +10,7 @@ use base64::Engine as _;
 use tauri::{AppHandle, Manager};
 
 use crate::config::{self, AppConfig};
+use crate::device::link::{self, LinkStatus, SnapshotStore};
 use crate::device::{
     DeviceClient, DeviceInfo, DeviceSettingsUpdate, GalleryImage, GallerySummary, PlaylistSummary,
     ShowRequest,
@@ -72,23 +73,64 @@ pub(crate) fn active_client(app: &AppHandle) -> Result<DeviceClient, String> {
         .with_ble(device.ble_name.clone(), Some(device.name.clone())))
 }
 
-/// Resolve the [`DeviceClient`] a schedule should push to — the device the
-/// schedule is bound to (`device_id`), *not* whichever device the UI happens
-/// to have selected. An empty `device_id` (a legacy schedule from before
-/// per-device scheduling) falls back to the active device. A non-empty id that
-/// no longer matches any configured device (it was deleted) is a clear error;
-/// `scheduler.rs` turns that into a skipped run rather than a retry loop.
-pub(crate) fn client_for_device(app: &AppHandle, device_id: &str) -> Result<DeviceClient, String> {
-    let path = config_path(app)?;
-    let cfg = config::load(&path).map_err(|e| e.to_string())?;
-    let device = cfg
-        .device_for_schedule(device_id)
-        .ok_or_else(|| "device no longer configured".to_string())?;
+fn client_for_entry(device: &config::DeviceEntry) -> Result<DeviceClient, String> {
     if device.lan_ip.trim().is_empty() {
         return Err("device LAN IP is empty — save the connection settings first".to_string());
     }
     Ok(DeviceClient::new(normalize_base_url(&device.lan_ip))
         .with_ble(device.ble_name.clone(), Some(device.name.clone())))
+}
+
+/// The active device's id together with its client — for commands that also
+/// read/write that device's cached status snapshot.
+pub(crate) fn active_target(app: &AppHandle) -> Result<(String, DeviceClient), String> {
+    let cfg = config::load(&config_path(app)?).map_err(|e| e.to_string())?;
+    let device = cfg
+        .active_device()
+        .ok_or_else(|| "no device configured yet — save the connection settings first".to_string())?;
+    Ok((device.id.clone(), client_for_entry(device)?))
+}
+
+/// Resolve the device a schedule should push to — the device the schedule is
+/// bound to (`device_id`), *not* whichever device the UI happens to have
+/// selected — as its *resolved* id plus a [`DeviceClient`]. An empty
+/// `device_id` (a legacy schedule from before per-device scheduling) falls
+/// back to the active device. A non-empty id that no longer matches any
+/// configured device (it was deleted) is a clear error; `scheduler.rs` turns
+/// that into a skipped run rather than a retry loop.
+pub(crate) fn schedule_target(
+    app: &AppHandle,
+    device_id: &str,
+) -> Result<(String, DeviceClient), String> {
+    let cfg = config::load(&config_path(app)?).map_err(|e| e.to_string())?;
+    let device = cfg
+        .device_for_schedule(device_id)
+        .ok_or_else(|| "device no longer configured".to_string())?;
+    Ok((device.id.clone(), client_for_entry(device)?))
+}
+
+/// The on-disk last-known-status store (`device_state.json`).
+pub(crate) fn snapshot_store(app: &AppHandle) -> Option<SnapshotStore> {
+    let dir = app.path().app_data_dir().ok()?;
+    Some(SnapshotStore::new(dir.join(link::SNAPSHOT_FILE_NAME)))
+}
+
+/// Panel size from the device's cached snapshot — no request sent. `None`
+/// until the device has answered at least once.
+pub(crate) fn cached_panel_size(app: &AppHandle, device_id: &str) -> Option<(u32, u32)> {
+    snapshot_store(app)?.panel_size(device_id)
+}
+
+/// Persist a `/deviceInfo` the app just received (from a push, a wake or a
+/// user refresh) as `device_id`'s snapshot, and mirror it to the tray tooltip
+/// when it is the active device.
+pub(crate) fn remember_info(app: &AppHandle, device_id: &str, info: &DeviceInfo) {
+    if let Some(store) = snapshot_store(app) {
+        store.record(device_id, info, chrono::Utc::now().timestamp());
+    }
+    if active_device_id(app).as_deref() == Some(device_id) {
+        crate::tray::note_device_info(app, info);
+    }
 }
 
 /// The active device's opaque id, for keying the `last_push` store to the same
@@ -121,20 +163,41 @@ pub fn save_config(app: AppHandle, config: AppConfig) -> Result<(), String> {
     config::save(&path, &config).map_err(|e| e.to_string())
 }
 
+/// The active device's status for the UI, **never waking it** and sending as
+/// little as possible (see `device::link::status`): a sleeping device answers
+/// from the cached snapshot; `refresh = true` (the user pressed Refresh, or an
+/// action just changed something) fetches one live `/deviceInfo` if — and only
+/// if — the device is already awake.
 #[tauri::command]
-pub async fn device_info(app: AppHandle) -> Result<DeviceInfo, String> {
-    let client = active_client(&app)?;
-    let info = client.info().await.map_err(|e| e.to_string())?;
-    // Passively refresh the tray tooltip from info the UI already asked for
-    // (the tray itself never polls or wakes the device).
-    crate::tray::note_device_info(&app, &info);
-    Ok(info)
+pub async fn device_status(app: AppHandle, refresh: bool) -> Result<LinkStatus, String> {
+    let (id, client) = active_target(&app)?;
+    let store = snapshot_store(&app).ok_or("could not resolve app data directory")?;
+    let status = link::status(
+        &client,
+        &store,
+        &id,
+        refresh,
+        chrono::Utc::now().timestamp(),
+        link::PROBE_TIMEOUT,
+    )
+    .await;
+    crate::tray::note_link_status(&app, &status);
+    Ok(status)
 }
 
+/// Explicit user wake: BLE pulse if needed, then report the fresh status (the
+/// `/deviceInfo` that proved it awake doubles as the new snapshot).
 #[tauri::command]
-pub async fn device_wake(app: AppHandle) -> Result<(), String> {
-    let client = active_client(&app)?;
-    client.wake_if_needed().await.map_err(|e| e.to_string())
+pub async fn device_wake(app: AppHandle) -> Result<LinkStatus, String> {
+    let (id, client) = active_target(&app)?;
+    let _guard = link::lock_device(&id).await;
+    let info = client.wake_if_needed().await.map_err(|e| e.to_string())?;
+    remember_info(&app, &id, &info);
+    Ok(LinkStatus {
+        info: Some(info),
+        seen_at: Some(chrono::Utc::now().timestamp()),
+        reachable: true,
+    })
 }
 
 /// Scan BLE for Bloomin8-like peripherals whose advertised name contains
@@ -326,6 +389,9 @@ pub fn purge_device_data(app: AppHandle, device_id: String) -> Result<(), String
         let _ = std::fs::remove_dir_all(dir.join("image-cache").join(&device_id));
     }
     crate::last_push::remove(&app, &device_id);
+    if let Some(store) = snapshot_store(&app) {
+        store.remove(&device_id);
+    }
     Ok(())
 }
 
@@ -493,21 +559,18 @@ pub(crate) fn process_push_image(
     Ok(jpeg)
 }
 
-/// Panel size from the active device (falls back to the default when it can't
-/// be reached, so preview still works offline).
-async fn active_panel_size(app: &AppHandle) -> (u32, u32) {
-    match active_client(app) {
-        Ok(client) => match client.info().await {
-            Ok(info) => (info.width, info.height),
-            Err(_) => (DEFAULT_PANEL_WIDTH, DEFAULT_PANEL_HEIGHT),
-        },
-        Err(_) => (DEFAULT_PANEL_WIDTH, DEFAULT_PANEL_HEIGHT),
-    }
+/// Panel size of the active device from its cached snapshot (falls back to
+/// the default before the device has ever answered). Never contacts the
+/// device — previews must not keep a battery-powered panel awake.
+fn active_panel_size(app: &AppHandle) -> (u32, u32) {
+    active_device_id(app)
+        .and_then(|id| cached_panel_size(app, &id))
+        .unwrap_or((DEFAULT_PANEL_WIDTH, DEFAULT_PANEL_HEIGHT))
 }
 
 /// Process `source` (a data URL) per the display settings and return the
 /// panel-ready JPEG as a data URL — for the push dialog's live preview.
-/// Never touches the device except to read its panel size.
+/// Never touches the device (the panel size comes from the cached snapshot).
 #[tauri::command]
 pub async fn preview_image(
     app: AppHandle,
@@ -517,7 +580,7 @@ pub async fn preview_image(
     mode: String,
     border: String,
 ) -> Result<String, String> {
-    let (pw, ph) = active_panel_size(&app).await;
+    let (pw, ph) = active_panel_size(&app);
     let bytes = decode_data_url(&source)?;
     let jpeg = process_push_image(
         &bytes,
@@ -543,38 +606,30 @@ pub async fn push_image(
     mode: String,
     border: String,
 ) -> Result<String, String> {
-    let client = active_client(&app)?;
-    let (pw, ph) = match client.info().await {
-        Ok(info) => (info.width, info.height),
-        Err(_) => (DEFAULT_PANEL_WIDTH, DEFAULT_PANEL_HEIGHT),
-    };
+    let (device_id, client) = active_target(&app)?;
     let bytes = decode_data_url(&source)?;
-    let jpeg = process_push_image(
-        &bytes,
-        pw,
-        ph,
-        orientation == "landscape",
-        rotate != "ccw",
-        &mode,
-        border == "white",
-    )?;
-    client.wake_if_needed().await.map_err(|e| e.to_string())?;
+    let landscape = orientation == "landscape";
+    let _guard = link::lock_device(&device_id).await;
     let now = chrono::Local::now().naive_local();
     let timestamp = now.format("%Y%m%d_%H%M%S").to_string();
-    let outcome = client
-        .upload_and_show(jpeg, "photo", WIDGET_GALLERY, &timestamp)
-        .await
-        .map_err(|e| e.to_string())?;
+    let outcome = link::push_rendered(
+        &client,
+        cached_panel_size(&app, &device_id),
+        |pw, ph| {
+            let jpeg =
+                process_push_image(&bytes, pw, ph, landscape, rotate != "ccw", &mode, border == "white");
+            async move { jpeg }
+        },
+        "photo",
+        WIDGET_GALLERY,
+        &timestamp,
+    )
+    .await?;
+    remember_info(&app, &device_id, &outcome.info);
     // Remember this push so the Device-page hero can show a landscape image
     // upright (best-effort — a failure here never fails the push).
-    if let Some(device_id) = active_device_id(&app) {
-        let orientation = if orientation == "landscape" {
-            "landscape"
-        } else {
-            "portrait"
-        };
-        crate::last_push::record(&app, &device_id, &outcome.filename, orientation);
-    }
+    let orientation = if landscape { "landscape" } else { "portrait" };
+    crate::last_push::record(&app, &device_id, &outcome.filename, orientation);
     Ok(outcome.filename)
 }
 
@@ -671,17 +726,11 @@ pub async fn reverse_geocode(lat: f64, lon: f64) -> Result<String, String> {
 /// Renders `req` and returns it as a `data:image/jpeg;base64,...` URL the
 /// frontend can drop straight into an `<img>` for the Widgets page's Preview
 /// button. Sizes to the active device's real panel dimensions when
-/// reachable, otherwise a documented default — Preview never touches the
-/// device itself.
+/// known (from the cached snapshot), otherwise a documented default — Preview
+/// never touches the device itself.
 #[tauri::command]
 pub async fn preview_widget(app: AppHandle, req: WidgetRenderConfig) -> Result<String, String> {
-    let (panel_width, panel_height) = match active_client(&app) {
-        Ok(client) => match client.info().await {
-            Ok(info) => (info.width, info.height),
-            Err(_) => (DEFAULT_PANEL_WIDTH, DEFAULT_PANEL_HEIGHT),
-        },
-        Err(_) => (DEFAULT_PANEL_WIDTH, DEFAULT_PANEL_HEIGHT),
-    };
+    let (panel_width, panel_height) = active_panel_size(&app);
     let cache_dir = widget_cache_dir(&app)?;
     let now = chrono::Local::now().naive_local();
 
@@ -703,42 +752,37 @@ pub async fn preview_widget(app: AppHandle, req: WidgetRenderConfig) -> Result<S
     ))
 }
 
-/// Renders `req` and pushes it to the active device (wake-if-needed ->
-/// render -> `upload_and_show`), returning the filename now displayed on the
+/// Renders `req` and pushes it to the active device (render ->
+/// wake-if-needed -> `upload_and_show`), returning the filename now displayed on the
 /// panel. This is a thin Tauri-command wrapper around
 /// `render_service::push_widget_config` — the scheduler calls that
 /// function directly instead of going through this command.
 #[tauri::command]
 pub async fn push_widget(app: AppHandle, req: WidgetRenderConfig) -> Result<String, String> {
-    let client = active_client(&app)?;
-    let (panel_width, panel_height) = match client.info().await {
-        Ok(info) => (info.width, info.height),
-        Err(_) => (DEFAULT_PANEL_WIDTH, DEFAULT_PANEL_HEIGHT),
-    };
+    let (device_id, client) = active_target(&app)?;
     let cache_dir = widget_cache_dir(&app)?;
+    let _guard = link::lock_device(&device_id).await;
     let now = chrono::Local::now().naive_local();
 
     let outcome = render_service::push_widget_config(
         &app,
         &client,
         &req,
-        panel_width,
-        panel_height,
+        cached_panel_size(&app, &device_id),
         &cache_dir,
         WIDGET_GALLERY,
         now,
     )
     .await?;
+    remember_info(&app, &device_id, &outcome.info);
     // Remember this push's orientation so the Device-page hero can render a
     // landscape widget upright (best-effort — never fails the push).
-    if let Some(device_id) = active_device_id(&app) {
-        crate::last_push::record(
-            &app,
-            &device_id,
-            &outcome.filename,
-            orientation_str(req.orientation),
-        );
-    }
+    crate::last_push::record(
+        &app,
+        &device_id,
+        &outcome.filename,
+        orientation_str(req.orientation),
+    );
     Ok(outcome.filename)
 }
 

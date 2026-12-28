@@ -74,7 +74,7 @@ pub fn run() {
             capture::spike_log,
             commands::get_config,
             commands::save_config,
-            commands::device_info,
+            commands::device_status,
             commands::device_wake,
             commands::ble_scan,
             commands::device_sleep,

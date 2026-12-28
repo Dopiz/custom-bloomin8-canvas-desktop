@@ -23,11 +23,11 @@ import {
   deviceSleep,
   deviceWake,
   errorMessage,
-  fetchDeviceInfo,
+  fetchDeviceStatus,
   getConfig,
   lastPush,
 } from "../api/device";
-import type { AppConfig, DeviceEntry, DeviceInfo, PanelOrientation } from "../types";
+import type { AppConfig, DeviceEntry, DeviceInfo, LinkStatus, PanelOrientation } from "../types";
 import ConfirmDialog from "./ConfirmDialog";
 import {
   Button,
@@ -60,6 +60,15 @@ function activeDeviceOf(cfg: AppConfig | null): DeviceEntry | undefined {
   );
 }
 
+/** "just now" / "5 min ago" / "3 h ago" / "2 d ago" for a unix-seconds time. */
+function formatAgo(unixSeconds: number): string {
+  const s = Math.max(0, Math.floor(Date.now() / 1000) - unixSeconds);
+  if (s < 60) return "just now";
+  if (s < 3600) return `${Math.floor(s / 60)} min ago`;
+  if (s < 86400) return `${Math.floor(s / 3600)} h ago`;
+  return `${Math.floor(s / 86400)} d ago`;
+}
+
 export default function DevicePage({
   onDeviceName,
 }: {
@@ -73,6 +82,10 @@ export default function DevicePage({
   const [info, setInfo] = useState<DeviceInfo | null>(null);
   const [infoState, setInfoState] = useState<InfoState>("empty");
   const [infoError, setInfoError] = useState("");
+  // Whether the device is awake right now, and when `info` was last received
+  // from it (unix seconds). While asleep, `info` is the last-known snapshot.
+  const [reachable, setReachable] = useState(false);
+  const [seenAt, setSeenAt] = useState<number | null>(null);
 
   // Last-pushed record for the active device — lets the hero show a landscape
   // image (stored rotated 90° into the portrait panel file) the right way up.
@@ -154,27 +167,41 @@ export default function DevicePage({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  async function refreshInfo() {
+  function applyStatus(status: LinkStatus) {
+    setReachable(status.reachable);
+    setSeenAt(status.seen_at);
+    setInfoState("loaded");
+    const result = status.info;
+    if (!result) {
+      setInfo(null);
+      return;
+    }
+    setInfo(result);
+    // Refresh the last-pushed record alongside device info so the hero knows
+    // whether the currently-shown image should be rendered upright.
+    lastPush()
+      .then(setLastPushed)
+      .catch(() => setLastPushed(null));
+    onDeviceName?.(typeof result.name === "string" ? result.name : "");
+    setSettingsName((result.name as string) ?? "");
+    setSettingsSleepDuration(
+      result.sleep_duration !== undefined ? String(result.sleep_duration) : "",
+    );
+    setSettingsMaxIdle(result.max_idle != null ? String(result.max_idle) : "");
+    setSettingsWakeSens(
+      result.idx_wake_sens !== undefined ? String(result.idx_wake_sens) : "",
+    );
+  }
+
+  /** Load the device status. Battery-first: the default (page open) sends the
+   * device no HTTP and shows the last-known snapshot; `live` (the Refresh
+   * button, or right after an action) fetches fresh info only if the device is
+   * already awake. Neither ever wakes it — that's the Wake button's job. */
+  async function refreshInfo(live = false) {
     setInfoState("loading");
     setInfoError("");
     try {
-      const result = await fetchDeviceInfo();
-      setInfo(result);
-      setInfoState("loaded");
-      // Refresh the last-pushed record alongside device info so the hero knows
-      // whether the currently-shown image should be rendered upright.
-      lastPush()
-        .then(setLastPushed)
-        .catch(() => setLastPushed(null));
-      onDeviceName?.(typeof result.name === "string" ? result.name : "");
-      setSettingsName((result.name as string) ?? "");
-      setSettingsSleepDuration(
-        result.sleep_duration !== undefined ? String(result.sleep_duration) : "",
-      );
-      setSettingsMaxIdle(result.max_idle !== undefined ? String(result.max_idle) : "");
-      setSettingsWakeSens(
-        result.idx_wake_sens !== undefined ? String(result.idx_wake_sens) : "",
-      );
+      applyStatus(await fetchDeviceStatus(live));
     } catch (e) {
       setInfoState("error");
       setInfoError(errorMessage(e));
@@ -183,13 +210,22 @@ export default function DevicePage({
 
   async function runAction(
     kind: Exclude<Action, null | "settings">,
-    fn: () => Promise<void>,
+    fn: () => Promise<LinkStatus | void>,
     successMessage: string,
   ) {
     setAction(kind);
     try {
-      await fn();
-      await refreshInfo();
+      const status = await fn();
+      if (status) {
+        // Wake already returns the fresh status — no second request.
+        applyStatus(status);
+      } else if (kind === "sleep" || kind === "reboot") {
+        // The device is going offline on purpose: don't poke it again (a
+        // request now would only keep it awake or time out).
+        setReachable(false);
+      } else {
+        await refreshInfo(true);
+      }
       toast.show("success", successMessage);
     } catch (e) {
       toast.show("error", errorMessage(e));
@@ -211,7 +247,7 @@ export default function DevicePage({
         idx_wake_sens: settingsWakeSens.trim() ? Number(settingsWakeSens) : undefined,
       });
       toast.show("success", "Settings saved");
-      await refreshInfo();
+      await refreshInfo(true);
     } catch (e) {
       toast.show("error", errorMessage(e));
     } finally {
@@ -226,15 +262,26 @@ export default function DevicePage({
   const wifiSsid = typeof info?.sta_ssid === "string" ? info.sta_ssid : "";
   const lanIp =
     (typeof info?.sta_ip === "string" && info.sta_ip) || activeDevice?.lan_ip || "";
+  const online = infoState === "loaded" && reachable;
+  // Asleep is the normal resting state of a battery-powered panel, not an
+  // error: show it neutrally with how old the displayed info is.
   const statusTone: "online" | "offline" | "idle" =
-    infoState === "loaded" ? "online" : infoState === "error" ? "offline" : "idle";
-  const statusLabel =
-    infoState === "loaded"
-      ? "Online"
+    online ? "online" : infoState === "error" ? "offline" : "idle";
+  // Opening the page never queries an awake device either, so say how old the
+  // shown info is; Refresh fetches it live.
+  const stale = seenAt != null && Date.now() / 1000 - seenAt > 60;
+  const statusLabel = online
+    ? stale
+      ? `Online · updated ${formatAgo(seenAt)}`
+      : "Online"
+    : infoState === "loaded"
+      ? seenAt
+        ? `Asleep · last seen ${formatAgo(seenAt)}`
+        : "Asleep or unreachable"
       : infoState === "error"
         ? "Unreachable"
         : infoState === "loading"
-          ? "Connecting…"
+          ? "Checking…"
           : "Not set up";
 
   // Basename of the currently-shown image (info.image is `/gallerys/<g>/<name>`).
@@ -364,7 +411,7 @@ export default function DevicePage({
               label="Refresh"
               busy={infoState === "loading"}
               disabled={!hasDevice}
-              onClick={refreshInfo}
+              onClick={() => refreshInfo(true)}
             />
             <HeroAction
               icon={Power}

@@ -64,11 +64,14 @@ pub struct GalleryImage {
 }
 
 /// Result of a successful [`crate::device::DeviceClient::upload_and_show`]
-/// call: the fresh filename that was uploaded and verified as displayed.
+/// call: the fresh filename that was uploaded and verified as displayed, plus
+/// the `/deviceInfo` used for that verification (so the caller can refresh its
+/// cached status snapshot without another request).
 #[derive(Debug, Clone, PartialEq)]
 pub struct UploadAndShowResult {
     pub filename: String,
     pub gallery: String,
+    pub info: DeviceInfo,
 }
 
 /// An entry in `GET /gallery/list` (the list of galleries, as opposed to
