@@ -1,8 +1,8 @@
 name: Release
 
 # Manual, one-click release: bump the version everywhere, tag it, build the
-# macOS bundle (Windows temporarily disabled), and publish a GitHub Release with
-# it attached — all from a single "Run workflow" click.
+# macOS and Windows bundles, and publish a GitHub Release with them attached —
+# all from a single "Run workflow" click.
 #
 #   Actions -> Release -> Run workflow -> enter version (e.g. 0.2.0)
 #
@@ -90,10 +90,11 @@ jobs:
           - platform: macos-latest
             args: "--target universal-apple-darwin"
             rust-targets: "aarch64-apple-darwin,x86_64-apple-darwin"
-          # Windows build temporarily disabled — uncomment to re-enable.
-          # - platform: windows-latest
-          #   args: ""
-          #   rust-targets: ""
+          # Windows 10/11 x64: NSIS (.exe) + MSI installers. Unsigned, so
+          # SmartScreen warns on first launch ("More info" -> "Run anyway").
+          - platform: windows-latest
+            args: ""
+            rust-targets: ""
     runs-on: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v4
